@@ -75,10 +75,14 @@ pub fn prefetch(
 
     // Build a fallback index keyed by (name, version) so we can match hashes
     // even when the package ID format differs (old vs new cargo format).
-    let hashes_by_name_version: HashMap<(String, String), &String> = old_prefetched_hashes
-        .iter()
-        .filter_map(|(id, hash)| parse_package_id_components(&id.repr).map(|key| (key, hash)))
-        .collect();
+    // We keep the original PackageId so we can validate git revs.
+    let hashes_by_name_version: HashMap<(String, String), (&PackageId, &String)> =
+        old_prefetched_hashes
+            .iter()
+            .filter_map(|(id, hash)| {
+                parse_package_id_components(&id.repr).map(|key| (key, (id, hash)))
+            })
+            .collect();
 
     // Only copy used hashes over to the new map.
     let mut hashes = BTreeMap::<PackageId, String>::new();
@@ -115,8 +119,12 @@ pub fn prefetch(
                             source: HashSource::Existing,
                         })
                         .or_else(|| {
+                            let lengthened = id_shortener.lengthen_ref(&p.package_id);
                             old_prefetched_hashes
-                                .get(id_shortener.lengthen_ref(&p.package_id))
+                                .get(lengthened)
+                                .filter(|_| {
+                                    is_cache_valid_for_git_source(&p.source, &lengthened.repr)
+                                })
                                 .map(|hash| HashWithSource {
                                     sha256: hash.clone(),
                                     source: HashSource::Prefetched,
@@ -127,7 +135,10 @@ pub fn prefetch(
                             // format differs between the hashes file and cargo metadata.
                             hashes_by_name_version
                                 .get(&(p.crate_name.clone(), p.version.to_string()))
-                                .map(|hash| HashWithSource {
+                                .filter(|(cached_id, _)| {
+                                    is_cache_valid_for_git_source(&p.source, &cached_id.repr)
+                                })
+                                .map(|(_, hash)| HashWithSource {
                                     sha256: (*hash).clone(),
                                     source: HashSource::Prefetched,
                                 })
@@ -181,10 +192,11 @@ pub fn prefetch(
 
         for package in packages {
             if hash_source == HashSource::Prefetched {
-                hashes.insert(
-                    id_shortener.lengthen_ref(&package.package_id).clone(),
-                    sha256.clone(),
+                let key = cache_key_with_git_rev(
+                    id_shortener.lengthen_ref(&package.package_id),
+                    &package.source,
                 );
+                hashes.insert(key, sha256.clone());
             }
         }
     }
@@ -287,6 +299,40 @@ fn get_command_output(cmd: &str, args: &[&str]) -> Result<String, Error> {
     String::from_utf8(output.stdout)
         .map(|s| s.trim().to_string())
         .map_err(|_e| format_err!("output of '{} {}' is not UTF8!", cmd, args.join(" ")))
+}
+
+/// Check whether a cached hash is still valid for the given source.
+///
+/// For git sources, the cache key must contain the git rev to be
+/// considered valid.  Branch-based PackageIds (e.g.
+/// `git+https://…?branch=main#pkg@1.0.0`) do not include the commit
+/// hash, so a stale entry from a previous commit would otherwise be
+/// reused silently.
+fn is_cache_valid_for_git_source(source: &ResolvedSource, cache_key_repr: &str) -> bool {
+    match source {
+        ResolvedSource::Git(git) => cache_key_repr.contains(&git.rev),
+        _ => true,
+    }
+}
+
+/// For git sources whose PackageId does not already contain the
+/// resolved rev, embed it in the cache key so that future lookups
+/// can distinguish between different commits.
+fn cache_key_with_git_rev(package_id: &PackageId, source: &ResolvedSource) -> PackageId {
+    if let ResolvedSource::Git(git) = source {
+        if !package_id.repr.contains(&git.rev) {
+            // Insert "&rev=<hash>" before the "#" fragment so that
+            // parse_package_id_components still extracts (name, version)
+            // correctly from the fragment.
+            if let Some(hash_pos) = package_id.repr.find('#') {
+                let (url_part, fragment) = package_id.repr.split_at(hash_pos);
+                return PackageId {
+                    repr: format!("{}&rev={}{}", url_part, git.rev, fragment),
+                };
+            }
+        }
+    }
+    package_id.clone()
 }
 
 /// A crate source that potentially has a prefetchable hash.
@@ -527,7 +573,6 @@ mod tests {
         let hashes_path = temp_dir.path().join("crate-hashes.json");
 
         // The PackageId for a branch-based git dep does NOT include the commit hash.
-        // Multi-crate format: git+URL#NAME@VERSION
         let pkg_id_repr = "git+https://github.com/example/repo?branch=main#mypkg@1.0.0";
         let pkg_id = PackageId {
             repr: pkg_id_repr.to_string(),
@@ -564,6 +609,64 @@ mod tests {
         assert!(
             result.is_err(),
             "Expected prefetch to fail (stale cache should be invalidated, \
+             triggering a re-prefetch of the non-existent repo), but got: {:?}",
+            result
+        );
+
+        temp_dir.close().unwrap();
+    }
+
+    /// Same scenario via the (name, version) fallback path. When the
+    /// PackageId format differs between `crate-hashes.json` (old-style) and
+    /// cargo metadata (new-style), the primary lookup misses. The fallback
+    /// must also check the git rev, not just (name, version). After the fix,
+    /// the stale entry is skipped and `nix-prefetch-git` is invoked (and
+    /// fails on the non-existent repo).
+    #[test]
+    fn test_stale_cache_hit_via_name_version_fallback() {
+        let temp_dir = tempdir::TempDir::new("stale_cache_fallback_test").unwrap();
+        let hashes_path = temp_dir.path().join("crate-hashes.json");
+
+        // Old-style PackageId in the cache file (different format from what
+        // cargo metadata now produces).
+        let old_style_id = PackageId {
+            repr: "mypkg 1.0.0 (git+https://github.com/example/repo?branch=main#old-commit-000)"
+                .to_string(),
+        };
+
+        let mut old_hashes = BTreeMap::new();
+        old_hashes.insert(old_style_id, "stale-fallback-hash".to_string());
+        let json = serde_json::to_vec_pretty(&old_hashes).unwrap();
+        let mut f = std::fs::File::create(&hashes_path).unwrap();
+        f.write_all(&json).unwrap();
+
+        // New-style PackageId from current cargo metadata.
+        let new_style_id = PackageId {
+            repr: "git+https://github.com/example/repo?branch=main#mypkg@1.0.0".to_string(),
+        };
+
+        let config = config_with_hashes(hashes_path);
+        let from_lock_file: HashMap<PackageId, String> = HashMap::new();
+        let shortener = PackageIdShortener::identity();
+
+        let derivation = git_crate_derivation(
+            new_style_id.clone(),
+            "mypkg",
+            "1.0.0",
+            "https://github.com/example/repo",
+            "new-commit-xyz789",
+            Some("main"),
+        );
+
+        let result = prefetch(&config, &from_lock_file, &[derivation], &shortener);
+
+        // The (name, version) fallback should also check that the git rev
+        // matches. Since "new-commit-xyz789" differs from "old-commit-000",
+        // the stale entry must be skipped, causing a re-prefetch attempt
+        // that fails on the non-existent repo.
+        assert!(
+            result.is_err(),
+            "Expected prefetch to fail (stale fallback cache should be invalidated, \
              triggering a re-prefetch of the non-existent repo), but got: {:?}",
             result
         );
@@ -608,64 +711,6 @@ mod tests {
         assert!(
             result.is_err(),
             "Expected prefetch to fail (stale cache should be invalidated, \
-             triggering a re-prefetch of the non-existent repo), but got: {:?}",
-            result
-        );
-
-        temp_dir.close().unwrap();
-    }
-
-    /// Same scenario via the (name, version) fallback path. When the
-    /// PackageId format differs between `crate-hashes.json` (old-style) and
-    /// cargo metadata (new-style), the primary lookup misses. The fallback
-    /// must also check the git rev, not just (name, version). After the fix,
-    /// the stale entry is skipped and `nix-prefetch-git` is invoked (and
-    /// fails on the non-existent repo).
-    #[test]
-    fn test_stale_cache_hit_via_name_version_fallback() {
-        let temp_dir = tempdir::TempDir::new("stale_cache_fallback_test").unwrap();
-        let hashes_path = temp_dir.path().join("crate-hashes.json");
-
-        // Old-style PackageId in the cache file (different format from what
-        // cargo metadata now produces).
-        let old_style_id = PackageId {
-            repr: "mypkg 1.0.0 (git+https://github.com/example/repo?branch=main#old-commit-000)"
-                .to_string(),
-        };
-
-        let mut old_hashes = BTreeMap::new();
-        old_hashes.insert(old_style_id, "stale-fallback-hash".to_string());
-        let json = serde_json::to_vec_pretty(&old_hashes).unwrap();
-        let mut f = std::fs::File::create(&hashes_path).unwrap();
-        f.write_all(&json).unwrap();
-
-        // New-style PackageId from current cargo metadata (multi-crate format).
-        let new_style_id = PackageId {
-            repr: "git+https://github.com/example/repo?branch=main#mypkg@1.0.0".to_string(),
-        };
-
-        let config = config_with_hashes(hashes_path);
-        let from_lock_file: HashMap<PackageId, String> = HashMap::new();
-        let shortener = PackageIdShortener::identity();
-
-        let derivation = git_crate_derivation(
-            new_style_id.clone(),
-            "mypkg",
-            "1.0.0",
-            "https://github.com/example/repo",
-            "new-commit-xyz789",
-            Some("main"),
-        );
-
-        let result = prefetch(&config, &from_lock_file, &[derivation], &shortener);
-
-        // The (name, version) fallback should also check that the git rev
-        // matches. Since "new-commit-xyz789" differs from "old-commit-000",
-        // the stale entry must be skipped, causing a re-prefetch attempt
-        // that fails on the non-existent repo.
-        assert!(
-            result.is_err(),
-            "Expected prefetch to fail (stale fallback cache should be invalidated, \
              triggering a re-prefetch of the non-existent repo), but got: {:?}",
             result
         );
