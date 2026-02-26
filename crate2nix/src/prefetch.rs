@@ -390,6 +390,13 @@ impl PrefetchableSource for GitSource {
 #[cfg(test)]
 mod tests {
     use super::parse_package_id_components;
+    use super::prefetch;
+    use crate::metadata::PackageIdShortener;
+    use crate::resolve::{CrateDerivation, GitSource, ResolvedSource};
+    use cargo_metadata::PackageId;
+    use semver::Version;
+    use std::collections::{BTreeMap, HashMap};
+    use std::io::Write;
 
     #[test]
     fn old_format_crates_io() {
@@ -457,5 +464,268 @@ mod tests {
             parse_package_id_components(id),
             Some(("libsqlite3-sys".to_string(), "0.15.0+8.9.1".to_string()))
         );
+    }
+
+    /// Helper: create a minimal CrateDerivation with a git source.
+    fn git_crate_derivation(
+        package_id: PackageId,
+        name: &str,
+        version: &str,
+        git_url: &str,
+        rev: &str,
+        git_ref: Option<&str>,
+    ) -> CrateDerivation {
+        CrateDerivation {
+            package_id,
+            crate_name: name.to_string(),
+            edition: "2021".to_string(),
+            authors: vec![],
+            version: Version::parse(version).unwrap(),
+            links: None,
+            source: ResolvedSource::Git(GitSource {
+                url: url::Url::parse(git_url).unwrap(),
+                rev: rev.to_string(),
+                r#ref: git_ref.map(|s| s.to_string()),
+                sha256: None,
+            }),
+            lib_crate_types: vec![],
+            dependencies: vec![],
+            build_dependencies: vec![],
+            dev_dependencies: vec![],
+            features: BTreeMap::new(),
+            resolved_default_features: vec![],
+            build: None,
+            lib: None,
+            binaries: vec![],
+            proc_macro: false,
+            is_root_or_workspace_member: false,
+        }
+    }
+
+    /// Helper: create a GenerateConfig with crate_hashes_json pointing at the given path.
+    fn config_with_hashes(crate_hashes_json: std::path::PathBuf) -> crate::GenerateConfig {
+        crate::GenerateConfig {
+            cargo_toml: vec!["Cargo.toml".into()],
+            crate_hashes_json,
+            nixpkgs_path: "bogus".into(),
+            other_metadata_options: vec![],
+            output: "Cargo.nix".into(),
+            use_cargo_lock_checksums: true,
+            read_crate_hashes: true,
+            registry_hashes_json: "registry-hashes.json".into(),
+        }
+    }
+
+    /// When a branch-based git dependency moves to a new commit, the cache
+    /// in `crate-hashes.json` should be invalidated — the old hash must NOT
+    /// be reused. After invalidation, `prefetch()` will attempt to call
+    /// `nix-prefetch-git`, which fails here because the repo doesn't exist.
+    /// An error proves the stale cache was correctly skipped.
+    #[test]
+    fn test_stale_cache_hit_for_branch_dep() {
+        let temp_dir = tempdir::TempDir::new("stale_cache_test").unwrap();
+        let hashes_path = temp_dir.path().join("crate-hashes.json");
+
+        // The PackageId for a branch-based git dep does NOT include the commit hash.
+        // Multi-crate format: git+URL#NAME@VERSION
+        let pkg_id_repr = "git+https://github.com/example/repo?branch=main#mypkg@1.0.0";
+        let pkg_id = PackageId {
+            repr: pkg_id_repr.to_string(),
+        };
+
+        // Seed the cache with a hash from the OLD commit.
+        let mut old_hashes = BTreeMap::new();
+        old_hashes.insert(pkg_id.clone(), "stale-hash-from-old-commit".to_string());
+        let json = serde_json::to_vec_pretty(&old_hashes).unwrap();
+        let mut f = std::fs::File::create(&hashes_path).unwrap();
+        f.write_all(&json).unwrap();
+
+        let config = config_with_hashes(hashes_path);
+        let from_lock_file: HashMap<PackageId, String> = HashMap::new();
+        let shortener = PackageIdShortener::identity();
+
+        // The derivation points to a NEW commit, but the PackageId is the same
+        // (branch-based IDs don't change when the branch advances).
+        let derivation = git_crate_derivation(
+            pkg_id.clone(),
+            "mypkg",
+            "1.0.0",
+            "https://github.com/example/repo",
+            "new-commit-abc123",
+            Some("main"),
+        );
+
+        let result = prefetch(&config, &from_lock_file, &[derivation], &shortener);
+
+        // The stale cache entry should be invalidated because the git rev
+        // changed. Since nix-prefetch-git will fail on the non-existent repo,
+        // prefetch() should return an error — proving the cache was skipped
+        // and a re-prefetch was attempted.
+        assert!(
+            result.is_err(),
+            "Expected prefetch to fail (stale cache should be invalidated, \
+             triggering a re-prefetch of the non-existent repo), but got: {:?}",
+            result
+        );
+
+        temp_dir.close().unwrap();
+    }
+
+    /// Same as `test_stale_cache_hit_for_branch_dep` but with the single-crate
+    /// PackageId format (`git+URL#VERSION` instead of `git+URL#NAME@VERSION`).
+    /// Cargo uses this format when the git repo contains a single crate.
+    #[test]
+    fn test_stale_cache_hit_for_branch_dep_single_crate() {
+        let temp_dir = tempdir::TempDir::new("stale_cache_single_crate_test").unwrap();
+        let hashes_path = temp_dir.path().join("crate-hashes.json");
+
+        let pkg_id_repr = "git+https://github.com/example/repo?branch=main#1.0.0";
+        let pkg_id = PackageId {
+            repr: pkg_id_repr.to_string(),
+        };
+
+        let mut old_hashes = BTreeMap::new();
+        old_hashes.insert(pkg_id.clone(), "stale-hash-from-old-commit".to_string());
+        let json = serde_json::to_vec_pretty(&old_hashes).unwrap();
+        let mut f = std::fs::File::create(&hashes_path).unwrap();
+        f.write_all(&json).unwrap();
+
+        let config = config_with_hashes(hashes_path);
+        let from_lock_file: HashMap<PackageId, String> = HashMap::new();
+        let shortener = PackageIdShortener::identity();
+
+        let derivation = git_crate_derivation(
+            pkg_id.clone(),
+            "mypkg",
+            "1.0.0",
+            "https://github.com/example/repo",
+            "new-commit-abc123",
+            Some("main"),
+        );
+
+        let result = prefetch(&config, &from_lock_file, &[derivation], &shortener);
+
+        assert!(
+            result.is_err(),
+            "Expected prefetch to fail (stale cache should be invalidated, \
+             triggering a re-prefetch of the non-existent repo), but got: {:?}",
+            result
+        );
+
+        temp_dir.close().unwrap();
+    }
+
+    /// Same scenario via the (name, version) fallback path. When the
+    /// PackageId format differs between `crate-hashes.json` (old-style) and
+    /// cargo metadata (new-style), the primary lookup misses. The fallback
+    /// must also check the git rev, not just (name, version). After the fix,
+    /// the stale entry is skipped and `nix-prefetch-git` is invoked (and
+    /// fails on the non-existent repo).
+    #[test]
+    fn test_stale_cache_hit_via_name_version_fallback() {
+        let temp_dir = tempdir::TempDir::new("stale_cache_fallback_test").unwrap();
+        let hashes_path = temp_dir.path().join("crate-hashes.json");
+
+        // Old-style PackageId in the cache file (different format from what
+        // cargo metadata now produces).
+        let old_style_id = PackageId {
+            repr: "mypkg 1.0.0 (git+https://github.com/example/repo?branch=main#old-commit-000)"
+                .to_string(),
+        };
+
+        let mut old_hashes = BTreeMap::new();
+        old_hashes.insert(old_style_id, "stale-fallback-hash".to_string());
+        let json = serde_json::to_vec_pretty(&old_hashes).unwrap();
+        let mut f = std::fs::File::create(&hashes_path).unwrap();
+        f.write_all(&json).unwrap();
+
+        // New-style PackageId from current cargo metadata (multi-crate format).
+        let new_style_id = PackageId {
+            repr: "git+https://github.com/example/repo?branch=main#mypkg@1.0.0".to_string(),
+        };
+
+        let config = config_with_hashes(hashes_path);
+        let from_lock_file: HashMap<PackageId, String> = HashMap::new();
+        let shortener = PackageIdShortener::identity();
+
+        let derivation = git_crate_derivation(
+            new_style_id.clone(),
+            "mypkg",
+            "1.0.0",
+            "https://github.com/example/repo",
+            "new-commit-xyz789",
+            Some("main"),
+        );
+
+        let result = prefetch(&config, &from_lock_file, &[derivation], &shortener);
+
+        // The (name, version) fallback should also check that the git rev
+        // matches. Since "new-commit-xyz789" differs from "old-commit-000",
+        // the stale entry must be skipped, causing a re-prefetch attempt
+        // that fails on the non-existent repo.
+        assert!(
+            result.is_err(),
+            "Expected prefetch to fail (stale fallback cache should be invalidated, \
+             triggering a re-prefetch of the non-existent repo), but got: {:?}",
+            result
+        );
+
+        temp_dir.close().unwrap();
+    }
+
+    /// Same as `test_stale_cache_hit_via_name_version_fallback` but the
+    /// derivation uses the single-crate PackageId format (`git+URL#VERSION`).
+    /// The fallback index won't contain this entry (parse_package_id_components
+    /// returns None for the `#VERSION` format), so the primary lookup must
+    /// handle invalidation on its own.
+    #[test]
+    fn test_stale_cache_hit_via_name_version_fallback_single_crate() {
+        let temp_dir =
+            tempdir::TempDir::new("stale_cache_fallback_single_crate_test").unwrap();
+        let hashes_path = temp_dir.path().join("crate-hashes.json");
+
+        // Old-style cache entry that parse_package_id_components can index.
+        let old_style_id = PackageId {
+            repr: "mypkg 1.0.0 (git+https://github.com/example/repo?branch=main#old-commit-000)"
+                .to_string(),
+        };
+
+        let mut old_hashes = BTreeMap::new();
+        old_hashes.insert(old_style_id, "stale-fallback-hash".to_string());
+        let json = serde_json::to_vec_pretty(&old_hashes).unwrap();
+        let mut f = std::fs::File::create(&hashes_path).unwrap();
+        f.write_all(&json).unwrap();
+
+        // Single-crate format: primary lookup misses (different key),
+        // and parse_package_id_components returns None for #VERSION,
+        // so the fallback by (name, version) is the only path that
+        // could match — and it must still check the git rev.
+        let new_style_id = PackageId {
+            repr: "git+https://github.com/example/repo?branch=main#1.0.0".to_string(),
+        };
+
+        let config = config_with_hashes(hashes_path);
+        let from_lock_file: HashMap<PackageId, String> = HashMap::new();
+        let shortener = PackageIdShortener::identity();
+
+        let derivation = git_crate_derivation(
+            new_style_id.clone(),
+            "mypkg",
+            "1.0.0",
+            "https://github.com/example/repo",
+            "new-commit-xyz789",
+            Some("main"),
+        );
+
+        let result = prefetch(&config, &from_lock_file, &[derivation], &shortener);
+
+        assert!(
+            result.is_err(),
+            "Expected prefetch to fail (stale fallback cache should be invalidated, \
+             triggering a re-prefetch of the non-existent repo), but got: {:?}",
+            result
+        );
+
+        temp_dir.close().unwrap();
     }
 }

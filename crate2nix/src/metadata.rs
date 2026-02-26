@@ -258,3 +258,15 @@ impl PackageIdShortener {
         n
     }
 }
+
+#[cfg(test)]
+impl PackageIdShortener {
+    /// Creates a shortener that returns all inputs unchanged.
+    /// Useful for tests that don't need real package ID shortening.
+    pub fn identity() -> Self {
+        Self {
+            substitution: HashMap::new(),
+            reverse: HashMap::new(),
+        }
+    }
+}
