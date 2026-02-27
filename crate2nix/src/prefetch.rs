@@ -56,6 +56,27 @@ struct SourcePrefetchBundle<'a> {
     hash: Option<HashWithSource>,
 }
 
+/// Constructs a cache key for a package that is suitable for `crate-hashes.json`.
+///
+/// For git sources, the key includes the git revision so that cache entries are
+/// invalidated when the underlying commit changes (e.g., when a branch dependency
+/// is updated to a new commit). For non-git sources, the key is the lengthened
+/// `PackageId`.
+pub(crate) fn cache_key_for_package(
+    package: &CrateDerivation,
+    id_shortener: &PackageIdShortener,
+) -> PackageId {
+    match &package.source {
+        ResolvedSource::Git(GitSource { url, rev, .. }) => PackageId {
+            repr: format!(
+                "git+{}?rev={}#{}@{}",
+                url, rev, package.crate_name, package.version
+            ),
+        },
+        _ => id_shortener.lengthen_ref(&package.package_id).clone(),
+    }
+}
+
 /// Uses `nix-prefetch` to get the hashes of the sources for the given packages if they come from crates.io.
 ///
 /// Uses and updates the existing hashes in the `config.crate_hash_json` file.
@@ -81,7 +102,10 @@ pub fn prefetch(
         .collect();
 
     // Only copy used hashes over to the new map.
-    let mut hashes = BTreeMap::<PackageId, String>::new();
+    // file_hashes: keyed by rev-aware cache key, written to crate-hashes.json.
+    let mut file_hashes = BTreeMap::<PackageId, String>::new();
+    // return_hashes: keyed by lengthened PackageId, returned for use by lib.rs.
+    let mut return_hashes = BTreeMap::<PackageId, String>::new();
 
     // Multiple packages might be fetched from the same source.
     //
@@ -115,8 +139,30 @@ pub fn prefetch(
                             source: HashSource::Existing,
                         })
                         .or_else(|| {
+                            // Look up by the rev-aware cache key (includes rev for
+                            // git sources). This is the primary lookup path.
+                            let key = cache_key_for_package(p, id_shortener);
                             old_prefetched_hashes
-                                .get(id_shortener.lengthen_ref(&p.package_id))
+                                .get(&key)
+                                .map(|hash| HashWithSource {
+                                    sha256: hash.clone(),
+                                    source: HashSource::Prefetched,
+                                })
+                        })
+                        .or_else(|| {
+                            // Fallback: try old-style PackageId lookup.
+                            // For git sources, only accept the cached hash if the
+                            // key contains the current git revision; otherwise the
+                            // hash may be stale (e.g. a branch dependency that has
+                            // advanced to a new commit).
+                            let lengthened = id_shortener.lengthen_ref(&p.package_id);
+                            if let ResolvedSource::Git(GitSource { rev, .. }) = &p.source {
+                                if !lengthened.repr.contains(rev.as_str()) {
+                                    return None;
+                                }
+                            }
+                            old_prefetched_hashes
+                                .get(lengthened)
                                 .map(|hash| HashWithSource {
                                     sha256: hash.clone(),
                                     source: HashSource::Prefetched,
@@ -125,6 +171,11 @@ pub fn prefetch(
                         .or_else(|| {
                             // Fallback: match by (name, version) when the package ID
                             // format differs between the hashes file and cargo metadata.
+                            // Skip for git sources to avoid matching stale hashes from
+                            // a different revision.
+                            if matches!(&p.source, ResolvedSource::Git(_)) {
+                                return None;
+                            }
                             hashes_by_name_version
                                 .get(&(p.crate_name.clone(), p.version.to_string()))
                                 .map(|hash| HashWithSource {
@@ -181,7 +232,11 @@ pub fn prefetch(
 
         for package in packages {
             if hash_source == HashSource::Prefetched {
-                hashes.insert(
+                file_hashes.insert(
+                    cache_key_for_package(package, id_shortener),
+                    sha256.clone(),
+                );
+                return_hashes.insert(
                     id_shortener.lengthen_ref(&package.package_id).clone(),
                     sha256.clone(),
                 );
@@ -189,10 +244,10 @@ pub fn prefetch(
         }
     }
 
-    if hashes != old_prefetched_hashes {
+    if file_hashes != old_prefetched_hashes {
         std::fs::write(
             &config.crate_hashes_json,
-            serde_json::to_vec_pretty(&hashes)?,
+            serde_json::to_vec_pretty(&file_hashes)?,
         )
         .map_err(|e| {
             format_err!(
@@ -207,7 +262,7 @@ pub fn prefetch(
         );
     }
 
-    Ok(hashes)
+    Ok(return_hashes)
 }
 
 /// Prefetch the config.json file from all the derivation's private registries.
@@ -389,7 +444,13 @@ impl PrefetchableSource for GitSource {
 
 #[cfg(test)]
 mod tests {
+    use super::cache_key_for_package;
     use super::parse_package_id_components;
+    use crate::resolve::{CrateDerivation, CratesIoSource, GitSource, ResolvedSource};
+    use cargo_metadata::PackageId;
+    use semver::Version;
+    use std::collections::BTreeMap;
+    use url::Url;
 
     #[test]
     fn old_format_crates_io() {
@@ -457,5 +518,135 @@ mod tests {
             parse_package_id_components(id),
             Some(("libsqlite3-sys".to_string(), "0.15.0+8.9.1".to_string()))
         );
+    }
+
+    /// Helper to create a minimal CrateDerivation for testing.
+    fn make_crate_derivation(
+        name: &str,
+        version: &str,
+        package_id: &str,
+        source: ResolvedSource,
+    ) -> CrateDerivation {
+        CrateDerivation {
+            package_id: PackageId {
+                repr: package_id.to_string(),
+            },
+            crate_name: name.to_string(),
+            edition: "2021".to_string(),
+            authors: vec![],
+            version: Version::parse(version).unwrap(),
+            links: None,
+            source,
+            lib_crate_types: vec![],
+            dependencies: vec![],
+            build_dependencies: vec![],
+            dev_dependencies: vec![],
+            features: BTreeMap::new(),
+            resolved_default_features: vec![],
+            build: None,
+            lib: None,
+            binaries: vec![],
+            proc_macro: false,
+            is_root_or_workspace_member: false,
+        }
+    }
+
+    #[test]
+    fn cache_key_for_git_source_includes_rev() {
+        let mut env = crate::test::MetadataEnv::default();
+        let mut pkg = env.add_package_and_node("dummy");
+        pkg.make_root();
+        let indexed = env.indexed_metadata();
+
+        let derivation = make_crate_derivation(
+            "my-crate",
+            "1.0.0",
+            "git+https://github.com/example/repo#my-crate@1.0.0",
+            ResolvedSource::Git(GitSource {
+                url: Url::parse("https://github.com/example/repo").unwrap(),
+                rev: "abc123def456".to_string(),
+                r#ref: Some("main".to_string()),
+                sha256: None,
+            }),
+        );
+
+        let key = cache_key_for_package(&derivation, &indexed.id_shortener);
+        assert_eq!(
+            key.repr,
+            "git+https://github.com/example/repo?rev=abc123def456#my-crate@1.0.0"
+        );
+
+        env.close();
+    }
+
+    #[test]
+    fn cache_key_for_git_source_changes_with_rev() {
+        let mut env = crate::test::MetadataEnv::default();
+        let mut pkg = env.add_package_and_node("dummy");
+        pkg.make_root();
+        let indexed = env.indexed_metadata();
+
+        let derivation_v1 = make_crate_derivation(
+            "my-crate",
+            "1.0.0",
+            "git+https://github.com/example/repo#my-crate@1.0.0",
+            ResolvedSource::Git(GitSource {
+                url: Url::parse("https://github.com/example/repo").unwrap(),
+                rev: "aaaa".to_string(),
+                r#ref: Some("main".to_string()),
+                sha256: None,
+            }),
+        );
+
+        let derivation_v2 = make_crate_derivation(
+            "my-crate",
+            "1.0.0",
+            "git+https://github.com/example/repo#my-crate@1.0.0",
+            ResolvedSource::Git(GitSource {
+                url: Url::parse("https://github.com/example/repo").unwrap(),
+                rev: "bbbb".to_string(),
+                r#ref: Some("main".to_string()),
+                sha256: None,
+            }),
+        );
+
+        let key_v1 = cache_key_for_package(&derivation_v1, &indexed.id_shortener);
+        let key_v2 = cache_key_for_package(&derivation_v2, &indexed.id_shortener);
+
+        // Same PackageId but different revs must produce different cache keys.
+        assert_ne!(key_v1, key_v2);
+        assert!(key_v1.repr.contains("aaaa"));
+        assert!(key_v2.repr.contains("bbbb"));
+
+        env.close();
+    }
+
+    #[test]
+    fn cache_key_for_crates_io_source_uses_package_id() {
+        let mut env = crate::test::MetadataEnv::default();
+        let mut pkg = env.add_package_and_node("dummy");
+        pkg.make_root();
+        let indexed = env.indexed_metadata();
+
+        let package_id =
+            "registry+https://github.com/rust-lang/crates.io-index#serde@1.0.160";
+        let derivation = make_crate_derivation(
+            "serde",
+            "1.0.160",
+            package_id,
+            ResolvedSource::CratesIo(CratesIoSource {
+                name: "serde".to_string(),
+                version: Version::parse("1.0.160").unwrap(),
+                sha256: None,
+            }),
+        );
+
+        let key = cache_key_for_package(&derivation, &indexed.id_shortener);
+
+        // For non-git sources, the key should be the lengthened PackageId
+        // (or the PackageId itself if no shortening was applied).
+        assert_eq!(key.repr, package_id);
+
+        env.close();
     }
 }
